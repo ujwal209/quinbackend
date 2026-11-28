@@ -5,6 +5,7 @@ from base64 import b64decode
 from binascii import Error as Base64Error
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
+from typing import Literal
 from anyio import move_on_after
 from bson import ObjectId
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -181,6 +182,28 @@ class BulkMoveRequest(BaseModel):
 class BulkDeleteRequest(BaseModel):
     document_ids: list[str] = Field(default_factory=list)
     folder_ids: list[str] = Field(default_factory=list)
+
+
+@router.get("/picker")
+async def list_picker_items(
+    kind: Literal["documents", "folders"],
+    after: str | None = None,
+    current_user: dict = Depends(get_current_user),
+):
+    query = {"user_id": current_user["id"]}
+    if after:
+        if not ObjectId.is_valid(after):
+            raise HTTPException(400, "Invalid Library cursor.")
+        query["_id"] = {"$gt": ObjectId(after)}
+    projection = (
+        {"title": 1, "folder_id": 1, "status": 1}
+        if kind == "documents" else {"name": 1, "parent_id": 1, "ancestors": 1}
+    )
+    page_size = 400
+    rows = await db[kind].find(query, projection).sort("_id", 1).limit(page_size + 1).to_list(length=page_size + 1)
+    visible = rows[:page_size]
+    next_cursor = str(visible[-1]["_id"]) if len(rows) > page_size else None
+    return {"items": [{"id": str(row.pop("_id")), **row} for row in visible], "next_cursor": next_cursor}
 
 
 @router.get("/storage")

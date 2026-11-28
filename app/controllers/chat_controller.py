@@ -20,7 +20,8 @@ class ChatStreamRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=6000, description="Student's question or study request")
     session_id: Optional[str] = Field(default=None, description="Existing chat session ID")
     folder_id: Optional[str] = Field(default=None, description="Restrict RAG search to this folder")
-    document_ids: list[str] = Field(default_factory=list, max_length=40, description="Specific selected document IDs")
+    document_ids: list[str] = Field(default_factory=list, max_length=5000, description="Specific selected document IDs")
+    all_documents: bool = False
     project_id: Optional[str] = None
     regenerate: bool = False
     activity_kind: ActivityKind | None = None
@@ -49,13 +50,13 @@ async def stream_chat(body: ChatStreamRequest, current_user: dict = Depends(get_
         # Forces Android OkHttp & reverse proxies to open the stream immediately
         yield f": {' ' * 2048}\n\n"
         try:
-            async with asyncio.timeout(90):
+            async with asyncio.timeout(44):
                 from app.agents.study_agent import stream_study_agent
 
                 async for chunk in stream_study_agent(user_id=user_id, session_doc=session_doc, **body.model_dump()):
                     yield chunk
         except TimeoutError:
-            payload = {"type": "error", "message": "Quin ran out of time. Try a shorter question or turn off deep research."}
+            payload = {"type": "error", "message": "Quin didn’t finish in time. Try again, narrow the topic, or switch from Deep Search to Web Search."}
             yield f"data: {json.dumps(payload)}\n\n"
         except Exception as exc:
             location = traceback.extract_tb(exc.__traceback__)[-1]

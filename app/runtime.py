@@ -9,7 +9,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 ON_VERCEL = os.getenv("VERCEL") == "1"
 VERCEL_UPLOAD_BYTES = 4 * 1024 * 1024
 UPLOAD_WORK_SECONDS = 175
-GENERATION_WORK_SECONDS = 235
+GENERATION_WORK_SECONDS = 180
 logger = logging.getLogger(__name__)
 
 
