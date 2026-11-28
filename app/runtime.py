@@ -22,13 +22,14 @@ class WorkBudgetMiddleware:
         if scope["type"] != "http" or scope.get("method") != "POST":
             return await self.app(scope, receive, send)
         upload = path.endswith(("/documents/upload", "/ai-packs"))
-        heavy = upload or path.endswith(("/study-tools", "/revise", "/rollover"))
+        finalizing_upload = "/documents/uploads/" in path and path.endswith("/complete")
+        heavy = upload or finalizing_upload or path.endswith(("/study-tools", "/revise", "/rollover"))
         if not heavy:
             return await self.app(scope, receive, send)
         headers = dict(scope.get("headers", []))
         length = headers.get(b"content-length", b"")
         if ON_VERCEL and upload and length.isdigit() and int(length) > VERCEL_UPLOAD_BYTES:
-            response = JSONResponse({"detail": "This upload exceeds Vercel’s 4 MB request allowance in Quin. Choose smaller files or use indexed Library PDFs."}, status_code=413)
+            response = JSONResponse({"detail": "This direct upload exceeds Quin’s Vercel request allowance. Use the updated Library uploader or choose indexed Library PDFs for an AI Pack."}, status_code=413)
             return await response(scope, receive, send)
 
         started = False
@@ -40,10 +41,10 @@ class WorkBudgetMiddleware:
             await send(message)
 
         try:
-            async with asyncio.timeout(UPLOAD_WORK_SECONDS if upload else GENERATION_WORK_SECONDS):
+            async with asyncio.timeout(UPLOAD_WORK_SECONDS if upload or finalizing_upload else GENERATION_WORK_SECONDS):
                 await self.app(scope, receive, tracked_send)
         except TimeoutError:
-            logger.warning("request_budget_exhausted kind=%s", "upload" if upload else "generation")
+            logger.warning("request_budget_exhausted kind=%s", "upload" if upload or finalizing_upload else "generation")
             if started:
                 raise
             response = JSONResponse(

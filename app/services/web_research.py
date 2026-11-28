@@ -4,7 +4,6 @@ import ipaddress
 import socket
 from urllib.parse import urlsplit
 
-import trafilatura
 
 
 def extract_article(url: str) -> str | None:
@@ -34,4 +33,6 @@ def extract_article(url: str) -> str | None:
         html = response.read(1_000_000)
     finally:
         connection.close()
+    import trafilatura
+
     return trafilatura.extract(html, url=url, favor_precision=True)

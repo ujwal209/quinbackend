@@ -1,14 +1,151 @@
-from datetime import datetime, timezone
+import asyncio
+import logging
+from base64 import b64decode
+from binascii import Error as Base64Error
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
+from anyio import move_on_after
 from bson import ObjectId
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from app.database import db
 from app.services.rag_service import ingest_document
 from app.services.storage_service import get_user_storage_stats
 from app.controllers.auth_controller import get_current_user
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+MAX_FILE_BYTES = 10 * 1024 * 1024
+UPLOAD_PART_BYTES = 3 * 512 * 1024
+UPLOAD_LIFETIME = timedelta(minutes=30)
+_upload_index_ready = False
+logger = logging.getLogger(__name__)
+
+
+class UploadStart(BaseModel):
+    filename: str = Field(min_length=1, max_length=200)
+    size: int = Field(gt=0, le=MAX_FILE_BYTES)
+    role: str = Field(default="Notes", max_length=100)
+    folder_id: str | None = None
+
+
+class UploadPart(BaseModel):
+    data: str = Field(max_length=UPLOAD_PART_BYTES * 4 // 3)
+
+
+async def ensure_upload_index():
+    global _upload_index_ready
+    if not _upload_index_ready:
+        await db["document_uploads"].create_index("expires_at", expireAfterSeconds=0)
+        _upload_index_ready = True
+
+
+async def validate_folder(user_id: str, folder_id: str | None) -> str | None:
+    if not folder_id or folder_id in ("null", "undefined"):
+        return None
+    if not ObjectId.is_valid(folder_id):
+        raise HTTPException(400, "Invalid folder_id")
+    if not await db["folders"].find_one({"_id": ObjectId(folder_id), "user_id": user_id}, {"_id": 1}):
+        raise HTTPException(404, "Target folder not found")
+    return folder_id
+
+
+async def finish_upload(request: Request, user_id: str, filename: str, data: bytes, role: str, folder_id: str | None):
+    document = await ingest_document(
+        user_id=user_id, filename=filename, file_bytes=data, role=role, folder_id=folder_id,
+    )
+    request.state.skip_activity = bool(document.get("already_exists"))
+    request.state.activity_detail = document["title"]
+    document["size_bytes"] = len(data)
+    return {"document": document, "storage": await get_user_storage_stats(user_id)}
+
+
+@router.post("/uploads", status_code=201)
+async def start_upload(body: UploadStart, current_user: dict = Depends(get_current_user)):
+    user_id = current_user["id"]
+    folder_id = await validate_folder(user_id, body.folder_id)
+    await ensure_upload_index()
+    now = datetime.now(timezone.utc)
+    upload_id = str(ObjectId())
+    try:
+        await db["document_uploads"].replace_one(
+            {"_id": user_id, "expires_at": {"$lte": now}},
+            {
+                "_id": user_id, "upload_id": upload_id, "filename": body.filename, "size": body.size,
+                "role": body.role, "folder_id": folder_id, "expires_at": now + UPLOAD_LIFETIME,
+                "parts": {}, "part_sizes": {}, "completing": False,
+            },
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        raise HTTPException(409, "Another file upload is in progress. Finish it before starting a new one.")
+    return {"upload_id": upload_id, "part_bytes": UPLOAD_PART_BYTES}
+
+
+def active_upload(user_id: str, upload_id: str) -> dict:
+    return {"_id": user_id, "upload_id": upload_id, "expires_at": {"$gt": datetime.now(timezone.utc)}}
+
+
+@router.put("/uploads/{upload_id}/parts/{part}", status_code=204)
+async def put_upload_part(upload_id: str, part: int, body: UploadPart, current_user: dict = Depends(get_current_user)):
+    if not 0 <= part < (MAX_FILE_BYTES + UPLOAD_PART_BYTES - 1) // UPLOAD_PART_BYTES:
+        raise HTTPException(400, "Invalid upload part number.")
+    try:
+        data = b64decode(body.data, validate=True)
+    except (Base64Error, ValueError):
+        raise HTTPException(400, "Invalid upload part data.")
+    if not data or len(data) > UPLOAD_PART_BYTES:
+        raise HTTPException(400, "Invalid upload part size.")
+    end = part * UPLOAD_PART_BYTES + len(data)
+    size = {"$gte": end} if len(data) == UPLOAD_PART_BYTES else end
+    result = await db["document_uploads"].update_one(
+        {**active_upload(current_user["id"], upload_id), "completing": False, "size": size},
+        {"$set": {f"parts.{part}": data, f"part_sizes.{part}": len(data)}},
+    )
+    if not result.matched_count:
+        raise HTTPException(409, "Upload part does not match an active upload.")
+    return Response(status_code=204)
+
+
+@router.post("/uploads/{upload_id}/complete")
+async def complete_upload(upload_id: str, request: Request, current_user: dict = Depends(get_current_user)):
+    user_id = current_user["id"]
+    query = active_upload(user_id, upload_id)
+    uploads = db["document_uploads"]
+    upload = await uploads.find_one_and_update(
+        {**query, "completing": False}, {"$set": {"completing": True}}, return_document=ReturnDocument.AFTER,
+    )
+    if upload is None:
+        raise HTTPException(409, "This upload is unavailable or is already being finalized.")
+    try:
+        size = upload["size"]
+        parts = (size + UPLOAD_PART_BYTES - 1) // UPLOAD_PART_BYTES
+        if any(upload["part_sizes"].get(str(part)) != min(UPLOAD_PART_BYTES, size - part * UPLOAD_PART_BYTES)
+               for part in range(parts)):
+            raise HTTPException(409, "Some file parts are missing. Upload them before finalizing.")
+        folder_id = await validate_folder(user_id, upload["folder_id"])
+        data = b"".join(upload["parts"][str(part)] for part in range(parts))
+        result = await finish_upload(request, user_id, upload["filename"], data, upload["role"], folder_id)
+    except (Exception, asyncio.CancelledError):
+        with move_on_after(3, shield=True):
+            try:
+                await uploads.update_one(query, {"$set": {"completing": False}})
+            except Exception:
+                logger.exception("document_upload_unlock_failed upload_id=%s", upload_id)
+        raise
+    try:
+        await uploads.delete_one(query)
+    except Exception:
+        logger.exception("document_upload_cleanup_failed upload_id=%s", upload_id)
+    return result
+
+
+@router.delete("/uploads/{upload_id}", status_code=204)
+async def cancel_upload(upload_id: str, current_user: dict = Depends(get_current_user)):
+    await db["document_uploads"].delete_one({**active_upload(current_user["id"], upload_id), "completing": False})
+    return Response(status_code=204)
+
 
 
 class RenameDocumentRequest(BaseModel):
@@ -76,38 +213,19 @@ async def upload_document(
     current_user: dict = Depends(get_current_user),
 ):
     user_id = current_user["id"]
-    clean_folder_id = folder_id if folder_id and folder_id not in ("null", "undefined", "") else None
-
-    if clean_folder_id:
-        if not ObjectId.is_valid(clean_folder_id):
-            raise HTTPException(status_code=400, detail="Invalid folder_id")
-        exists = await db["folders"].find_one({"_id": ObjectId(clean_folder_id), "user_id": user_id})
-        if not exists:
-            raise HTTPException(status_code=404, detail="Target folder not found")
-
-    limit = 10 * 1024 * 1024
-    file_bytes = await file.read(limit + 1)
-    if len(file_bytes) > limit:
+    folder_id = await validate_folder(user_id, folder_id)
+    file_bytes = await file.read(MAX_FILE_BYTES + 1)
+    if len(file_bytes) > MAX_FILE_BYTES:
         raise HTTPException(413, "Each file must be 10 MB or smaller.")
     if not file_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
-
-    doc_summary = await ingest_document(
-        user_id=user_id,
-        filename=(file.filename or "Untitled file")[:200],
-        file_bytes=file_bytes,
-        role=role,
-        folder_id=clean_folder_id,
-    )
-    request.state.skip_activity = bool(doc_summary.get("already_exists"))
-    request.state.activity_detail = doc_summary["title"]
-    doc_summary["size_bytes"] = len(file_bytes)
-    storage = await get_user_storage_stats(user_id)
-    return {"document": doc_summary, "storage": storage}
+        raise HTTPException(400, "Uploaded file is empty.")
+    return await finish_upload(request, user_id, (file.filename or "Untitled file")[:200], file_bytes, role, folder_id)
 
 
 @router.get("/{doc_id}/download", response_class=Response)
-async def download_document(doc_id: str, current_user: dict = Depends(get_current_user)):
+async def download_document(
+    doc_id: str, part: int | None = Query(default=None, ge=0), current_user: dict = Depends(get_current_user),
+):
     if not ObjectId.is_valid(doc_id):
         raise HTTPException(404, "File not found.")
     document = await db["documents"].find_one(
@@ -116,10 +234,19 @@ async def download_document(doc_id: str, current_user: dict = Depends(get_curren
     )
     if not document or "original" not in document:
         raise HTTPException(404, "Original file is unavailable.")
-    return Response(document["original"], media_type="application/octet-stream", headers={
+    data = document["original"]
+    headers = {
         "Content-Disposition": "attachment; filename*=UTF-8''" + quote(document["title"], safe=""),
         "Cache-Control": "private, no-store",
-    })
+    }
+    if part is not None:
+        offset = part * UPLOAD_PART_BYTES
+        if offset >= len(data):
+            raise HTTPException(416, "File part is out of range.")
+        end = min(offset + UPLOAD_PART_BYTES, len(data))
+        headers["Content-Range"] = f"bytes {offset}-{end - 1}/{len(data)}"
+        return Response(data[offset:end], status_code=206, media_type="application/octet-stream", headers=headers)
+    return Response(data, media_type="application/octet-stream", headers=headers)
 
 
 @router.patch("/{doc_id}/rename")

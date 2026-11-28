@@ -3,7 +3,10 @@ import os
 import logging
 import time
 from dotenv import load_dotenv
-from langchain_groq import ChatGroq
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from langchain_groq import ChatGroq
 
 load_dotenv()
 
@@ -65,9 +68,11 @@ class RoundRobinKeyPool:
 groq_pool = RoundRobinKeyPool("GROQ_API_KEYS", _parse_keys("GROQ_API_KEYS", "GROQ_API_KEY"))
 tavily_pool = RoundRobinKeyPool("TAVILY_API_KEYS", _parse_keys("TAVILY_API_KEYS", "TAVILY_API_KEY"))
 
-async def get_groq_llm(temperature: float = 0.2, max_tokens: int = 4096) -> tuple[ChatGroq, str]:
+async def get_groq_llm(temperature: float = 0.2, max_tokens: int = 4096) -> tuple["ChatGroq", str]:
     """Returns a LangChain ChatGroq instance bound strictly to openai/gpt-oss-120b."""
     api_key = await groq_pool.get_key()
+    from langchain_groq import ChatGroq
+
     llm = ChatGroq(
         api_key=api_key,
         model=GROQ_GPT_OSS_MODEL,

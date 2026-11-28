@@ -10,17 +10,14 @@ from typing import Annotated, Literal
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, model_validator
 
 from app.agents.study_activities import (
     CONCEPT_QUESTION_GUIDANCE, Flashcards, Quiz, StudyPlan, check_concept_question,
 )
-from app.agents.study_agent import _invoke_groq_with_failover
 from app.controllers.auth_controller import get_current_user
 from app.database import db
 from app.services.rag_service import embed_texts, vector_search_notes
-from app.services.pack_pdf import render_pack_pdf, validate_formula
 
 router = APIRouter(prefix="/study-tools", tags=["Study Tools"])
 logger = logging.getLogger(__name__)
@@ -207,7 +204,10 @@ def serialize(record: dict) -> dict:
 
 @router.get("")
 async def list_study_tools(current_user: dict = Depends(get_current_user)):
-    records = await db["study_tools"].find({"user_id": current_user["id"], "activity.kind": {"$ne": "pack"}}).sort("created_at", -1).to_list(length=None)
+    records = await db["study_tools"].find(
+        {"user_id": current_user["id"], "activity.kind": {"$ne": "pack"}},
+        {"activity": 1, "sources": 1, "created_at": 1, "revision_history": 1, "revision_id": 1},
+    ).sort("created_at", -1).to_list(length=None)
     return {"items": [serialize(record) for record in records]}
 
 
@@ -259,6 +259,9 @@ async def selected_sources(user_id: str, ids: list[str], topic: str, pattern: st
 
 
 async def build_activity(body: GenerateRequest, user_id: str, previous: dict | None = None, recent_revisions: list | None = None):
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from app.agents.study_agent import _invoke_groq_with_failover
+
     ids = list(dict.fromkeys(body.document_ids + ([body.exam_pattern_id] if body.exam_pattern_id else [])))
     if not all(ObjectId.is_valid(value) for value in ids):
         raise HTTPException(422, "Invalid document selection.")
@@ -385,6 +388,8 @@ async def build_activity(body: GenerateRequest, user_id: str, previous: dict | N
                 evidence = " ".join(formula.evidence.split())
                 if not evidence or not any(evidence in excerpts[source] for source in formula.source_ids):
                     raise ValueError("Formula evidence must quote an original excerpt.")
+                from app.services.pack_pdf import validate_formula
+
                 await asyncio.to_thread(validate_formula, formula.latex)
         if isinstance(activity, MindMap):
             excerpts = {source["id"]: " ".join(source["text"].casefold().split()) for source in sources}
@@ -646,6 +651,8 @@ async def download_study_pdf(item_id: str, current_user: dict = Depends(get_curr
         sections += [{"heading": f'Answer outline {index} · {item["marks"]} marks',
                       "summary": item["answer_outline"]} for index, item in enumerate(ordered, 1)]
         overview = "Exam-style practice questions, ordered by mark value. Answer outlines follow the questions."
+    from app.services.pack_pdf import render_pack_pdf
+
     data = await asyncio.to_thread(render_pack_pdf, activity["title"], overview, sections, label)
     return Response(data, media_type="application/pdf", headers={
         "Content-Disposition": "attachment; filename*=UTF-8''" + quote(activity["title"] + ".pdf", safe=""),

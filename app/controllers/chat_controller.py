@@ -9,7 +9,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from app.agents.study_activities import ActivityKind
-from app.agents.study_agent import stream_study_agent, summarize_and_rollover_session
 from app.controllers.auth_controller import get_current_user
 from app.database import db
 
@@ -44,6 +43,8 @@ async def stream_chat(body: ChatStreamRequest, current_user: dict = Depends(get_
         yield f": {' ' * 2048}\n\n"
         try:
             async with asyncio.timeout(90):
+                from app.agents.study_agent import stream_study_agent
+
                 async for chunk in stream_study_agent(user_id=user_id, **body.model_dump()):
                     yield chunk
         except TimeoutError:
@@ -123,6 +124,8 @@ async def manual_rollover_session(
     session = await db["chat_sessions"].find_one({"_id": ObjectId(session_id), "user_id": current_user["id"]})
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found.")
+
+    from app.agents.study_agent import summarize_and_rollover_session
 
     result = await summarize_and_rollover_session(
         current_user["id"],

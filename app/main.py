@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 from time import monotonic
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from app.controllers import (
     activity_controller,
@@ -15,7 +15,8 @@ from app.controllers import (
     onboarding_controller,
     study_tools_controller,
 )
-from app.database import ensure_vector_index
+from app.database import db, ensure_vector_index
+from app.services.storage_service import get_user_storage_stats
 from app.runtime import ON_VERCEL, WorkBudgetMiddleware
 
 logging.basicConfig(level=logging.WARNING)
@@ -61,6 +62,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Range"],
 )
 
 ROUTERS = [
@@ -78,3 +80,16 @@ ROUTERS = [
 for r in ROUTERS:
     app.include_router(r, prefix="/api")
     app.include_router(r)
+
+
+@app.get("/api/overview")
+@app.get("/overview", include_in_schema=False)
+async def overview(current_user: dict = Depends(auth_controller.get_current_user)):
+    user_id = current_user["id"]
+    storage, tools, packs, legacy_packs = await asyncio.gather(
+        get_user_storage_stats(user_id),
+        db["study_tools"].count_documents({"user_id": user_id, "activity.kind": {"$ne": "pack"}}),
+        db["ai_packs"].count_documents({"user_id": user_id}),
+        db["study_tools"].count_documents(ai_packs_controller.legacy_query(user_id)),
+    )
+    return {"storage": storage, "tools": tools, "packs": packs + legacy_packs}

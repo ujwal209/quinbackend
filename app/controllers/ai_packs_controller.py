@@ -9,13 +9,10 @@ from urllib.parse import quote
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
-from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, ValidationError
 
-from app.agents.study_agent import _invoke_groq_with_failover
 from app.controllers.auth_controller import get_current_user
 from app.database import db
-from app.services.pack_pdf import render_pack_pdf
 from app.services.rag_service import _read_pdf
 
 router = APIRouter(prefix="/ai-packs", tags=["AI Packs"])
@@ -157,6 +154,9 @@ async def indexed_pages(user_id: str, document_id: str):
 
 
 async def summarize_segment(segment: dict, document_number: int) -> SegmentAnalysis | None:
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from app.agents.study_agent import _invoke_groq_with_failover
+
     messages = [SystemMessage(content=(
         "Analyze this excerpt from one PDF. Group related material into clearly named topics. "
         "When the subject changes, give the new subject its own entry. Keep the order of the source. "
@@ -294,6 +294,8 @@ async def download_pack(item_id: str, current_user: dict = Depends(get_current_u
     sections = record["sections"]
     if record.get("warnings"):
         sections = [*sections, {"heading": "Source coverage", "summary": "\n".join(record["warnings"])}]
+    from app.services.pack_pdf import render_pack_pdf
+
     data = await asyncio.to_thread(render_pack_pdf, record["title"], record["overview"], sections)
     filename = re.sub(r"[^a-zA-Z0-9_-]+", "-", record["title"]).strip("-") or "quin-pack"
     return Response(data, media_type="application/pdf", headers={

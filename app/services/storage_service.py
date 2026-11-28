@@ -1,3 +1,5 @@
+import asyncio
+
 from bson import ObjectId
 from fastapi import HTTPException
 from app.database import db
@@ -8,8 +10,6 @@ DEFAULT_QUOTA_BYTES = 100 * 1024 * 1024
 
 async def get_user_storage_stats(user_id: str) -> dict:
     """Computes live storage usage, quota limit, file count, and folder count for a user."""
-    user_doc = await db["users"].find_one({"_id": ObjectId(user_id)}, {"storage_quota_bytes": 1})
-    quota_bytes = int((user_doc or {}).get("storage_quota_bytes") or DEFAULT_QUOTA_BYTES)
 
     pipeline = [
         {"$match": {"user_id": user_id}},
@@ -22,10 +22,14 @@ async def get_user_storage_stats(user_id: str) -> dict:
             }
         },
     ]
-    agg = await db["documents"].aggregate(pipeline).to_list(length=1)
+    user_doc, agg, folder_count = await asyncio.gather(
+        db["users"].find_one({"_id": ObjectId(user_id)}, {"storage_quota_bytes": 1}),
+        db["documents"].aggregate(pipeline).to_list(length=1),
+        db["folders"].count_documents({"user_id": user_id}),
+    )
+    quota_bytes = int((user_doc or {}).get("storage_quota_bytes") or DEFAULT_QUOTA_BYTES)
     used_bytes = int(agg[0]["used_bytes"]) if agg else 0
     file_count = int(agg[0]["file_count"]) if agg else 0
-    folder_count = await db["folders"].count_documents({"user_id": user_id})
 
     remaining_bytes = max(0, quota_bytes - used_bytes)
     percentage = round((used_bytes / quota_bytes) * 100, 2) if quota_bytes > 0 else 0.0

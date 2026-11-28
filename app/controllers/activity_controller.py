@@ -13,6 +13,7 @@ router = APIRouter(prefix="/activity", tags=["Activity"])
 logger = logging.getLogger(__name__)
 
 MUTATIONS = {
+    ("POST", "/documents/uploads/{upload_id}/complete"): ("library", "File uploaded"),
     ("POST", "/documents/upload"): ("library", "File uploaded"),
     ("PATCH", "/documents/{doc_id}/rename"): ("library", "File renamed"),
     ("PATCH", "/documents/{doc_id}/move"): ("library", "File moved"),
@@ -73,8 +74,10 @@ async def record_success(request: Request, status_code: int):
 @router.get("")
 async def list_activity(current_user: dict = Depends(get_current_user)):
     query = {"user_id": current_user["id"]}
-    items = await db["activity"].find(query, {"user_id": 0}).sort([("created_at", -1), ("_id", -1)]).to_list(length=40)
-    unread = await db["activity"].count_documents({**query, "read": False})
+    items, unread = await asyncio.gather(
+        db["activity"].find(query, {"user_id": 0}).sort([("created_at", -1), ("_id", -1)]).to_list(length=40),
+        db["activity"].count_documents({**query, "read": False}),
+    )
     for item in items:
         item["id"] = str(item.pop("_id"))
         item["created_at"] = item["created_at"].replace(tzinfo=timezone.utc)
