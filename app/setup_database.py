@@ -17,6 +17,9 @@ async def main():
             db["documents"].create_index([("user_id", 1), ("file_hash", 1)]),
             db["study_tools"].create_index([("user_id", 1), ("activity.kind", 1)]),
             db["ai_packs"].create_index("user_id"),
+            db["chat_sessions"].create_index([("user_id", 1), ("updated_at", -1)]),
+            db["chat_sessions"].create_index([("user_id", 1), ("folder_id", 1), ("updated_at", -1)]),
+            db["chat_projects"].create_index([("user_id", 1), ("created_at", 1)]),
             db["folders"].create_index([("user_id", 1), ("parent_id", 1)]),
             db["document_chunks"].create_index([("user_id", 1), ("document_id", 1), ("page", 1)]),
         )

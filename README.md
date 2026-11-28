@@ -19,3 +19,5 @@ Vercel Hobby caps each function payload at 4.5 MB. Updated Expo clients send Lib
 
 Quin caps upload work at 175 seconds, other generation at 235 seconds, and the chat stream at 90 seconds. Provider attempts are also bounded. A request can still return a controlled timeout if a provider stays slow. Check Vercel logs for `request_budget_exhausted` to distinguish the app's deadline from a platform timeout.
 
+
+API responses include a Server-Timing header for time to response start. Chat logs also report retrieval, first model content, generation, and persistence. Plain study chat streams Markdown while grounded answers and study activities are validated before delivery. Library transfers use raw 3 MiB parts and retain the 10 MiB per-file application limit.

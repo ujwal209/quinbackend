@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+from functools import lru_cache
 import time
 from dotenv import load_dotenv
 from typing import TYPE_CHECKING
@@ -71,9 +72,14 @@ tavily_pool = RoundRobinKeyPool("TAVILY_API_KEYS", _parse_keys("TAVILY_API_KEYS"
 async def get_groq_llm(temperature: float = 0.2, max_tokens: int = 4096) -> tuple["ChatGroq", str]:
     """Returns a LangChain ChatGroq instance bound strictly to openai/gpt-oss-120b."""
     api_key = await groq_pool.get_key()
+    return _groq_client(api_key, temperature, max_tokens), api_key
+
+
+@lru_cache(maxsize=32)
+def _groq_client(api_key: str, temperature: float, max_tokens: int) -> "ChatGroq":
     from langchain_groq import ChatGroq
 
-    llm = ChatGroq(
+    return ChatGroq(
         api_key=api_key,
         model=GROQ_GPT_OSS_MODEL,
         temperature=temperature,
@@ -81,4 +87,3 @@ async def get_groq_llm(temperature: float = 0.2, max_tokens: int = 4096) -> tupl
         max_retries=0,
         timeout=18,
     )
-    return llm, api_key

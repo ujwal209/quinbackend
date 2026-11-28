@@ -3,6 +3,7 @@ import json
 import logging
 import traceback
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Literal, Optional
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -31,12 +32,18 @@ class ChatStreamRequest(BaseModel):
 @router.post("/stream")
 async def stream_chat(body: ChatStreamRequest, current_user: dict = Depends(get_current_user)):
     user_id = current_user["id"]
-    if body.project_id:
-        await owned_project(body.project_id, user_id)
-    if body.session_id:
-        await owned_session(body.session_id, user_id)
-    elif body.regenerate:
+    started = monotonic()
+    if body.regenerate and not body.session_id:
         raise HTTPException(400, "Select a saved answer to regenerate.")
+    checks = []
+    if body.session_id:
+        checks.append(owned_session(body.session_id, user_id))
+    if body.project_id:
+        checks.append(owned_project(body.project_id, user_id))
+    results = await asyncio.gather(*checks)
+    session_doc = results[0] if body.session_id else None
+    logger = logging.getLogger(__name__)
+    logger.info("chat_stream_ready elapsed_ms=%d", (monotonic() - started) * 1000)
 
     async def event_generator():
         # Forces Android OkHttp & reverse proxies to open the stream immediately
@@ -45,7 +52,7 @@ async def stream_chat(body: ChatStreamRequest, current_user: dict = Depends(get_
             async with asyncio.timeout(90):
                 from app.agents.study_agent import stream_study_agent
 
-                async for chunk in stream_study_agent(user_id=user_id, **body.model_dump()):
+                async for chunk in stream_study_agent(user_id=user_id, session_doc=session_doc, **body.model_dump()):
                     yield chunk
         except TimeoutError:
             payload = {"type": "error", "message": "Quin ran out of time. Try a shorter question or turn off deep research."}
@@ -58,6 +65,8 @@ async def stream_chat(body: ChatStreamRequest, current_user: dict = Depends(get_
             )
             payload = {"type": "error", "message": "Quin could not finish this answer. Try again shortly."}
             yield f"data: {json.dumps(payload)}\n\n"
+        finally:
+            logger.info("chat_stream_closed elapsed_ms=%d", (monotonic() - started) * 1000)
 
     return StreamingResponse(
         event_generator(),
@@ -77,7 +86,14 @@ async def list_chat_sessions(
     query: dict = {"user_id": current_user["id"], "archived": True if archived else {"$ne": True}}
     if folder_id:
         query["folder_id"] = folder_id
-    sessions = await db["chat_sessions"].find(query).sort("updated_at", -1).to_list(length=None)
+    sessions = await db["chat_sessions"].aggregate([
+        {"$match": query},
+        {"$sort": {"updated_at": -1}},
+        {"$project": {
+            "project_id": 1, "title": 1, "folder_id": 1, "carried_summary": 1, "updated_at": 1,
+            "message_count": {"$size": {"$ifNull": ["$messages", []]}},
+        }},
+    ]).to_list(length=None)
     return {
         "sessions": [
             {
@@ -86,7 +102,7 @@ async def list_chat_sessions(
                 "title": s.get("title", "Study Chat"),
                 "folder_id": s.get("folder_id"),
                 "carried_summary": s.get("carried_summary"),
-                "message_count": len(s.get("messages", [])),
+                "message_count": s["message_count"],
                 "updated_at": s["updated_at"].isoformat(),
             }
             for s in sessions

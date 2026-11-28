@@ -41,18 +41,18 @@ async def record_workspace_activity(request: Request, call_next):
 
 
 @app.middleware("http")
-async def log_document_upload(request: Request, call_next):
-    if request.method != "POST" or not request.url.path.endswith("/documents/upload"):
-        return await call_next(request)
+async def log_request_latency(request: Request, call_next):
     start = monotonic()
     status_code = 500
     try:
         response = await call_next(request)
         status_code = response.status_code
+        response.headers["Server-Timing"] = f"app;dur={(monotonic() - start) * 1000:.1f}"
         return response
     finally:
         logging.getLogger(__name__).info(
-            "document_upload status=%s elapsed_ms=%d", status_code, (monotonic() - start) * 1000,
+            "request_ready method=%s route=%s status=%s elapsed_ms=%d", request.method,
+            getattr(request.scope.get("route"), "path", "unmatched"), status_code, (monotonic() - start) * 1000,
         )
 
 app.add_middleware(WorkBudgetMiddleware)

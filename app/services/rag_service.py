@@ -3,6 +3,7 @@ import hashlib
 import io
 import logging
 from pathlib import PurePath
+from time import monotonic
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 import httpx
@@ -63,8 +64,8 @@ async def embed_texts(texts: list[str], is_query: bool = False) -> list[list[flo
     if not voyage_keys:
         raise EmbeddingUnavailable("Voyage credentials are not configured.")
     async with httpx.AsyncClient(timeout=httpx.Timeout(14, connect=4)) as client:
-        for offset in range(0, len(texts), 32):
-            batch = texts[offset:offset + 32]
+        for offset in range(0, len(texts), 64):
+            batch = texts[offset:offset + 64]
             result = None
             for model, pool in voyage_pools.items():
                 for _ in range(min(2, pool.size)):
@@ -215,6 +216,7 @@ async def ingest_document(
     logger.info("document_ingestion_started document_id=%s bytes=%s", doc_id, len(file_bytes))
 
     try:
+        extraction_started = monotonic()
         try:
             if file_type in IMAGE_TYPES:
                 total_pages, extracted_pages = await extract_image_text(file_bytes)
@@ -226,7 +228,11 @@ async def ingest_document(
         ocr_pages_count = len(extracted_pages) if file_type in IMAGE_TYPES else 0
         unreadable_pages = total_pages - len(extracted_pages)
         chunks = _chunk_text_with_pages(extracted_pages)
+        embedding_started = monotonic()
         vectors = await embed_texts([c["text"] for c in chunks], is_query=False)
+
+        logger.info("document_index_stages extraction_ms=%d embedding_ms=%d chunks=%d",
+                    (embedding_started - extraction_started) * 1000, (monotonic() - embedding_started) * 1000, len(chunks))
 
         chunk_docs = [
             {

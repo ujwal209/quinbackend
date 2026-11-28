@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import json
 from base64 import b64decode
 from binascii import Error as Base64Error
 from datetime import datetime, timedelta, timezone
@@ -7,7 +8,7 @@ from urllib.parse import quote
 from anyio import move_on_after
 from bson import ObjectId
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from app.database import db
@@ -17,7 +18,9 @@ from app.controllers.auth_controller import get_current_user
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 MAX_FILE_BYTES = 10 * 1024 * 1024
-UPLOAD_PART_BYTES = 3 * 512 * 1024
+UPLOAD_PART_BYTES = 3 * 1024 * 1024
+DOWNLOAD_PART_BYTES = UPLOAD_PART_BYTES
+LEGACY_UPLOAD_PART_BYTES = 3 * 512 * 1024
 UPLOAD_LIFETIME = timedelta(minutes=30)
 _upload_index_ready = False
 logger = logging.getLogger(__name__)
@@ -74,6 +77,7 @@ async def start_upload(body: UploadStart, current_user: dict = Depends(get_curre
             {
                 "_id": user_id, "upload_id": upload_id, "filename": body.filename, "size": body.size,
                 "role": body.role, "folder_id": folder_id, "expires_at": now + UPLOAD_LIFETIME,
+                "part_bytes": UPLOAD_PART_BYTES,
                 "parts": {}, "part_sizes": {}, "completing": False,
             },
             upsert=True,
@@ -88,19 +92,30 @@ def active_upload(user_id: str, upload_id: str) -> dict:
 
 
 @router.put("/uploads/{upload_id}/parts/{part}", status_code=204)
-async def put_upload_part(upload_id: str, part: int, body: UploadPart, current_user: dict = Depends(get_current_user)):
-    if not 0 <= part < (MAX_FILE_BYTES + UPLOAD_PART_BYTES - 1) // UPLOAD_PART_BYTES:
+async def put_upload_part(upload_id: str, part: int, request: Request, current_user: dict = Depends(get_current_user)):
+    if not 0 <= part < (MAX_FILE_BYTES + LEGACY_UPLOAD_PART_BYTES - 1) // LEGACY_UPLOAD_PART_BYTES:
         raise HTTPException(400, "Invalid upload part number.")
+    binary = request.headers.get("content-type", "").split(";", 1)[0] == "application/octet-stream"
+    limit = UPLOAD_PART_BYTES if binary else (UPLOAD_PART_BYTES * 4 // 3) + 1024
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > limit:
+            raise HTTPException(413, "Upload part is too large.")
+        payload.extend(chunk)
     try:
-        data = b64decode(body.data, validate=True)
-    except (Base64Error, ValueError):
+        data = bytes(payload) if binary else b64decode(UploadPart.model_validate(json.loads(payload)).data, validate=True)
+    except (Base64Error, ValueError, ValidationError):
         raise HTTPException(400, "Invalid upload part data.")
     if not data or len(data) > UPLOAD_PART_BYTES:
         raise HTTPException(400, "Invalid upload part size.")
-    end = part * UPLOAD_PART_BYTES + len(data)
-    size = {"$gte": end} if len(data) == UPLOAD_PART_BYTES else end
+    sizes = []
+    for part_bytes in (UPLOAD_PART_BYTES, LEGACY_UPLOAD_PART_BYTES):
+        if len(data) <= part_bytes:
+            end = part * part_bytes + len(data)
+            expected = {"$gte": end} if len(data) == part_bytes else end
+            sizes.append({"part_bytes": part_bytes if part_bytes == UPLOAD_PART_BYTES else {"$exists": False}, "size": expected})
     result = await db["document_uploads"].update_one(
-        {**active_upload(current_user["id"], upload_id), "completing": False, "size": size},
+        {**active_upload(current_user["id"], upload_id), "completing": False, "$or": sizes},
         {"$set": {f"parts.{part}": data, f"part_sizes.{part}": len(data)}},
     )
     if not result.matched_count:
@@ -120,8 +135,9 @@ async def complete_upload(upload_id: str, request: Request, current_user: dict =
         raise HTTPException(409, "This upload is unavailable or is already being finalized.")
     try:
         size = upload["size"]
-        parts = (size + UPLOAD_PART_BYTES - 1) // UPLOAD_PART_BYTES
-        if any(upload["part_sizes"].get(str(part)) != min(UPLOAD_PART_BYTES, size - part * UPLOAD_PART_BYTES)
+        part_bytes = upload.get("part_bytes", LEGACY_UPLOAD_PART_BYTES)
+        parts = (size + part_bytes - 1) // part_bytes
+        if any(upload["part_sizes"].get(str(part)) != min(part_bytes, size - part * part_bytes)
                for part in range(parts)):
             raise HTTPException(409, "Some file parts are missing. Upload them before finalizing.")
         folder_id = await validate_folder(user_id, upload["folder_id"])
@@ -240,10 +256,10 @@ async def download_document(
         "Cache-Control": "private, no-store",
     }
     if part is not None:
-        offset = part * UPLOAD_PART_BYTES
+        offset = part * DOWNLOAD_PART_BYTES
         if offset >= len(data):
             raise HTTPException(416, "File part is out of range.")
-        end = min(offset + UPLOAD_PART_BYTES, len(data))
+        end = min(offset + DOWNLOAD_PART_BYTES, len(data))
         headers["Content-Range"] = f"bytes {offset}-{end - 1}/{len(data)}"
         return Response(data[offset:end], status_code=206, media_type="application/octet-stream", headers=headers)
     return Response(data, media_type="application/octet-stream", headers=headers)

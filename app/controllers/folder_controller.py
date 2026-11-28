@@ -1,3 +1,5 @@
+import asyncio
+import re
 from datetime import datetime, timezone
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -63,18 +65,19 @@ async def _build_breadcrumbs(user_id: str, folder_doc: dict | None) -> list[dict
 async def list_all_folders(current_user: dict = Depends(get_current_user)):
     """Handles both GET /api/folders and GET /api/folders/."""
     user_id = current_user["id"]
-    folders = await db["folders"].find({"user_id": user_id}).sort("name", 1).to_list(length=500)
+    folders, doc_agg = await asyncio.gather(
+        db["folders"].find({"user_id": user_id}).sort("name", 1).to_list(length=500),
+        db["documents"].aggregate([
+            {"$match": {"user_id": user_id, "folder_id": {"$ne": None}}},
+            {"$group": {"_id": "$folder_id", "count": {"$sum": 1}}},
+        ]).to_list(length=500),
+    )
 
     folder_counts: dict[str, int] = {}
-    for f in folders:
-        pid = f.get("parent_id")
-        if pid:
-            folder_counts[pid] = folder_counts.get(pid, 0) + 1
+    for folder in folders:
+        if parent_id := folder.get("parent_id"):
+            folder_counts[parent_id] = folder_counts.get(parent_id, 0) + 1
 
-    doc_agg = await db["documents"].aggregate([
-        {"$match": {"user_id": user_id, "folder_id": {"$ne": None}}},
-        {"$group": {"_id": "$folder_id", "count": {"$sum": 1}}},
-    ]).to_list(length=500)
     for row in doc_agg:
         fid = row["_id"]
         folder_counts[fid] = folder_counts.get(fid, 0) + row["count"]
@@ -100,24 +103,20 @@ async def browse_drive_folder(
         if not current_folder:
             raise HTTPException(status_code=404, detail="Folder not found")
 
-    breadcrumbs = await _build_breadcrumbs(user_id, current_folder)
-    storage = await get_user_storage_stats(user_id)
-
+    folder_query = {"user_id": user_id, "parent_id": folder_id}
+    document_query = {"user_id": user_id, "folder_id": folder_id}
     if search and search.strip():
-        regex = {"$regex": search.strip(), "$options": "i"}
-        child_folders = await db["folders"].find(
-            {"user_id": user_id, "name": regex}
-        ).sort("name", 1).to_list(length=100)
-        files = await db["documents"].find(
-            {"user_id": user_id, "title": regex}, {"original": 0}
-        ).sort("updated_at", -1).to_list(length=200)
-    else:
-        child_folders = await db["folders"].find(
-            {"user_id": user_id, "parent_id": folder_id}
-        ).sort("name", 1).to_list(length=200)
-        files = await db["documents"].find(
-            {"user_id": user_id, "folder_id": folder_id}, {"original": 0}
-        ).sort("created_at", -1).to_list(length=300)
+        regex = {"$regex": re.escape(search.strip()), "$options": "i"}
+        folder_query = {"user_id": user_id, "name": regex}
+        document_query = {"user_id": user_id, "title": regex}
+    searching = "title" in document_query
+    breadcrumbs, storage, child_folders, files = await asyncio.gather(
+        _build_breadcrumbs(user_id, current_folder),
+        get_user_storage_stats(user_id),
+        db["folders"].find(folder_query).sort("name", 1).to_list(length=100 if searching else 200),
+        db["documents"].find(document_query, {"original": 0})
+        .sort("updated_at" if searching else "created_at", -1).to_list(length=200 if searching else 300),
+    )
 
     unique_files = {}
     rank = {"ready": 3, "stored": 2, "processing": 1, "failed": 0}
