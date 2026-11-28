@@ -1,0 +1,15 @@
+fastapi[standard]
+motor
+pymongo
+pydantic-settings
+PyJWT
+passlib[bcrypt]
+bcrypt<5
+pypdf
+langchain-core
+langchain-groq
+tavily-python
+trafilatura
+reportlab
+matplotlib>=3.10
+pillow

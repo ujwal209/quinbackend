@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "fluid": true,
+  "regions": ["bom1"],
+  "functions": {
+    "app/main.py": {
+      "maxDuration": 300,
+      "includeFiles": "app/assets/quin-wordmark.png",
+      "excludeFiles": "{.env,.env.*,.venv/**,.vercel/**,**/__pycache__/**,tests/**}"
+    }
+  }
+}
