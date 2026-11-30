@@ -15,6 +15,19 @@ from app.utils.security import (
 
 OTP_EXPIRY_MINUTES = 10
 RESEND_COOLDOWN_SECONDS = 45
+VERIFICATION_EMAIL_FAILED = "We couldn’t send the verification email. Please request a new code."
+
+
+async def _deliver_verification_code(user: dict, code: str) -> bool:
+    if await send_verification_code_email(user["email"], user["full_name"], code):
+        return True
+
+    # Only clear the cooldown for this attempt. A newer code may already be in flight.
+    await db["users"].update_one(
+        {"_id": user["_id"], "verification_code": code},
+        {"$unset": {"last_otp_sent_at": ""}},
+    )
+    return False
 
 
 def compute_next_step(user: dict) -> str:
@@ -68,12 +81,10 @@ async def register_user(full_name: str, email: str, password: str) -> dict:
             },
         )
         updated = await db["users"].find_one({"_id": existing["_id"]})
-        email_sent = await send_verification_code_email(
-            normalized_email, full_name.strip(), otp_code
-        )
+        email_sent = await _deliver_verification_code(updated, otp_code)
         token = create_access_token(str(updated["_id"]), normalized_email)
         return {
-            "message": "Verification code sent to your email.",
+            "message": "Your verification email was accepted for delivery." if email_sent else VERIFICATION_EMAIL_FAILED,
             "email_sent": email_sent,
             "access_token": token,
             "token_type": "bearer",
@@ -99,13 +110,11 @@ async def register_user(full_name: str, email: str, password: str) -> dict:
     result = await db["users"].insert_one(new_user)
     new_user["_id"] = result.inserted_id
 
-    email_sent = await send_verification_code_email(
-        normalized_email, new_user["full_name"], otp_code
-    )
+    email_sent = await _deliver_verification_code(new_user, otp_code)
     token = create_access_token(str(result.inserted_id), normalized_email)
 
     return {
-        "message": "Account created. Enter the 6-digit code sent to your email.",
+        "message": "Your verification email was accepted for delivery." if email_sent else VERIFICATION_EMAIL_FAILED,
         "email_sent": email_sent,
         "access_token": token,
         "token_type": "bearer",
@@ -124,13 +133,10 @@ async def verify_email_code(email: str, code: str) -> dict:
         )
 
     if user.get("is_verified", False):
-        token = create_access_token(str(user["_id"]), normalized_email)
-        return {
-            "message": "Email is already verified.",
-            "access_token": token,
-            "token_type": "bearer",
-            "user": serialize_user(user),
-        }
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Email is already verified. Please sign in.",
+        )
 
     stored_code = user.get("verification_code")
     expires_at = user.get("verification_expires_at")
@@ -151,8 +157,8 @@ async def verify_email_code(email: str, code: str) -> dict:
             )
 
     now = datetime.now(timezone.utc)
-    await db["users"].update_one(
-        {"_id": user["_id"]},
+    result = await db["users"].update_one(
+        {"_id": user["_id"], "is_verified": {"$ne": True}, "verification_code": stored_code},
         {
             "$set": {
                 "is_verified": True,
@@ -162,6 +168,12 @@ async def verify_email_code(email: str, code: str) -> dict:
             }
         },
     )
+
+    if not result.modified_count:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This verification code is no longer current. Sign in or request a new code.",
+        )
 
     updated = await db["users"].find_one({"_id": user["_id"]})
     token = create_access_token(str(updated["_id"]), normalized_email)
@@ -213,13 +225,13 @@ async def resend_verification_code(email: str) -> dict:
         },
     )
 
-    email_sent = await send_verification_code_email(
-        normalized_email, user["full_name"], new_code
-    )
-    return {
-        "message": "A new verification code has been sent to your email.",
-        "email_sent": email_sent,
-    }
+    if not await _deliver_verification_code(user, new_code):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=VERIFICATION_EMAIL_FAILED,
+        )
+
+    return {"message": "Your new verification email was accepted for delivery.", "email_sent": True}
 
 
 async def login_user(email: str, password: str) -> dict:
@@ -248,16 +260,16 @@ async def login_user(email: str, password: str) -> dict:
                 }
             },
         )
-        email_sent = await send_verification_code_email(
-            normalized_email, user["full_name"], fresh_code
-        )
+        email_sent = await _deliver_verification_code(user, fresh_code)
 
     token = create_access_token(str(user["_id"]), normalized_email)
     serialized = serialize_user(user)
 
     return {
         "message": (
-            "Please verify your email to continue."
+            VERIFICATION_EMAIL_FAILED
+            if email_sent is False
+            else "Please verify your email to continue."
             if not serialized["is_verified"]
             else "Complete your profile setup to continue."
             if not serialized["is_onboarded"]

@@ -11,7 +11,7 @@ The backend uses the `quin_vector_index` Atlas index. For existing chunks that h
 
 1. Set the project's root to this backend directory and use the FastAPI preset. The app entry point is `app/main.py`. Keep Fluid Compute enabled. This project sets a 300-second function maximum and deploys to Mumbai (`bom1`). Use a region close to your MongoDB cluster if it lives elsewhere.
 2. Set `MONGODB_URI`, `DB_NAME` if using a different database, `JWT_SECRET`, `GROQ_API_KEYS`, and `VOYAGE_API_KEYS` in the Vercel dashboard. Keep your existing JWT secret if you want current sessions to remain valid. Use `TAVILY_API_KEYS` for web research. Image transcription uses the Groq key pool unless you set `GROQ_VISION_API_KEYS` separately.
-3. Configure email with `RESEND_API_KEY` and `EMAIL_FROM` for HTTPS delivery, or `EMAIL` and `APP_PASSWORD` for Gmail SMTP. Use a verified sender for Resend.
+3. Set `MAIL_RELAY_URL=https://smtp-service-navy.vercel.app/api/send` and set `MAIL_RELAY_KEY` to the same secret configured on the SMTP relay. The relay takes precedence when configured. With both relay variables unset, the backend can use `RESEND_API_KEY` with a verified `EMAIL_FROM`, or `EMAIL` and `APP_PASSWORD` for direct Gmail SMTP.
 4. From the backend directory, run `uv sync --locked`, then `uv run --locked python -m app.setup_database` against the deployment database. Wait for Atlas to show that `quin_vector_index` is queryable. Production requests skip index creation at startup.
 5. Deploy from this backend directory. Check `/api/health`, a small upload, a Study Tools request, and chat streaming. Point Expo at `EXPO_PUBLIC_QUIN_API_URL=https://YOUR-PROJECT.vercel.app/api`. For a custom Vercel domain, also set `EXPO_PUBLIC_VERCEL_UPLOADS=1` in the frontend.
 

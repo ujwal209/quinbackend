@@ -3,6 +3,7 @@ import logging
 import os
 import smtplib
 from email.message import EmailMessage
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 import httpx
 
@@ -12,6 +13,8 @@ SENDER_EMAIL = os.getenv("EMAIL", "").strip()
 APP_PASSWORD = os.getenv("APP_PASSWORD", "").replace(" ", "").strip()
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 EMAIL_FROM = os.getenv("EMAIL_FROM", "").strip()
+MAIL_RELAY_URL = os.getenv("MAIL_RELAY_URL", "").strip()
+MAIL_RELAY_KEY = os.getenv("MAIL_RELAY_KEY", "").strip()
 logger = logging.getLogger(__name__)
 
 
@@ -35,6 +38,27 @@ def _send_smtp_sync(to_email: str, subject: str, plain_body: str, html_body: str
 
 async def send_mail(to_email: str, subject: str, plain_body: str, html_body: str) -> bool:
     try:
+        if MAIL_RELAY_URL or MAIL_RELAY_KEY:
+            relay = urlsplit(MAIL_RELAY_URL)
+            if relay.scheme != "https" or not relay.hostname or len(MAIL_RELAY_KEY) < 32:
+                logger.warning("mail_relay_not_configured")
+                return False
+
+            async with asyncio.timeout(20):
+                async with httpx.AsyncClient(timeout=httpx.Timeout(18, connect=4)) as client:
+                    response = await client.post(
+                        MAIL_RELAY_URL,
+                        headers={"Authorization": f"Bearer {MAIL_RELAY_KEY}"},
+                        json={"to": to_email, "subject": subject, "text": plain_body, "html": html_body},
+                    )
+                    response.raise_for_status()
+
+            result = response.json()
+            if isinstance(result, dict) and result.get("accepted") is True:
+                return True
+            logger.warning("mail_relay_did_not_confirm_acceptance")
+            return False
+
         if RESEND_API_KEY and EMAIL_FROM:
             async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=4)) as client:
                 response = await client.post("https://api.resend.com/emails", headers={
@@ -44,7 +68,10 @@ async def send_mail(to_email: str, subject: str, plain_body: str, html_body: str
             return True
         async with asyncio.timeout(14):
             return await asyncio.to_thread(_send_smtp_sync, to_email, subject, plain_body, html_body)
-    except (TimeoutError, OSError, smtplib.SMTPException, httpx.HTTPError) as exc:
+    except httpx.HTTPStatusError as exc:
+        logger.warning("mail_provider_rejected status=%d", exc.response.status_code)
+        return False
+    except (TimeoutError, OSError, ValueError, httpx.HTTPError) as exc:
         logger.warning("mail_delivery_failed type=%s", type(exc).__name__)
         return False
 
